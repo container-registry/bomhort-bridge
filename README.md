@@ -64,7 +64,7 @@ after new SBOMs arrive (step 5).
 ## Step 2 — Run the bridge
 
 ```bash
-git clone https://github.com/Aloui-Ikram/bomhort-bridge.git
+git clone https://github.com/container-registry/bomhort-bridge.git
 cd bomhort-bridge
 
 export HARBOR_URL=http://<harbor-host>:<port>
