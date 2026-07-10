@@ -8,12 +8,15 @@
 // Files are named <project>__<repo>@<artifact-digest>.spdx.json so a re-scan
 // of the same artifact digest overwrites instead of duplicating, and written
 // with a "_" prefix first (BOMHort's watcher ignore-prefix) then renamed, so
-// the watcher never sees a half-written file. A re-scan whose SBOM differs
-// only in scan metadata (creationInfo, documentNamespace) is skipped
-// entirely so BOMHort's content-hash dedup never sees a spurious rewrite.
+// the watcher never sees a half-written file. Before writing, the SBOM is
+// normalized: the per-run scan metadata (creationInfo.created,
+// documentNamespace, annotationDate) is pinned to fixed values, so re-scans
+// of an unchanged artifact produce identical bytes and downstream
+// content-hash dedup works without tracking any previous version.
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -24,7 +27,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"time"
 )
@@ -196,48 +198,63 @@ func (b *bridge) fetchAndDrop(ctx context.Context, sbomRepo, sbomDigest, repoFul
 		return fmt.Errorf("fetching SBOM blob: %w", err)
 	}
 
+	normalized, err := normalizeSBOM(sbomBytes, artifactDigest)
+	if err != nil {
+		return fmt.Errorf("normalizing SBOM: %w", err)
+	}
+
 	name := sbomFileName(repoFullName, artifactDigest)
-	if existing, err := os.ReadFile(filepath.Join(b.cfg.sbomDir, name)); err == nil && sbomUnchanged(existing, sbomBytes) {
-		log.Printf("skipped %s (unchanged apart from scan metadata)", name)
+	if existing, err := os.ReadFile(filepath.Join(b.cfg.sbomDir, name)); err == nil && bytes.Equal(existing, normalized) {
+		log.Printf("skipped %s (no change after normalization)", name)
 		return nil
 	}
-	if err := writeAtomic(b.cfg.sbomDir, name, sbomBytes); err != nil {
+	if err := writeAtomic(b.cfg.sbomDir, name, normalized); err != nil {
 		return fmt.Errorf("writing %s: %w", name, err)
 	}
-	log.Printf("dropped %s (%d bytes)", name, len(sbomBytes))
+	log.Printf("dropped %s (%d bytes)", name, len(normalized))
 	return nil
 }
 
-// sbomUnchanged reports whether two SPDX documents are semantically equal,
-// ignoring the fields the scanner regenerates on every run even when the
-// artifact is unchanged: creationInfo timestamp, documentNamespace UUID, and
-// the per-package annotationDate Trivy stamps on every annotation. BOMHort
-// dedups by content hash, so rewriting equivalent-but-not-identical bytes
-// would make it ingest the same artifact as a duplicate.
-func sbomUnchanged(a, b []byte) bool {
-	var da, db map[string]any
-	if json.Unmarshal(a, &da) != nil || json.Unmarshal(b, &db) != nil {
-		return false
+// scannerRunEpoch replaces the per-run timestamps the scanner stamps into
+// every SBOM. SPDX requires these fields to exist, so they are pinned to a
+// fixed value rather than removed.
+const scannerRunEpoch = "1970-01-01T00:00:00Z"
+
+// normalizeSBOM pins the fields the scanner regenerates on every run even
+// when the artifact is unchanged: creationInfo.created, the random
+// documentNamespace UUID, and the annotationDate on every annotation. With
+// them pinned, scanning the same artifact digest always produces identical
+// bytes, so downstream content-hash dedup (BOMHort's watcher) works without
+// the bridge having to remember any previous version. Keys are re-marshalled
+// in sorted order, which makes the output deterministic.
+func normalizeSBOM(data []byte, artifactDigest string) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, err
 	}
-	for _, m := range []map[string]any{da, db} {
-		delete(m, "creationInfo")
-		delete(m, "documentNamespace")
-		stripScanMetadata(m)
+	if _, ok := doc["documentNamespace"]; ok {
+		doc["documentNamespace"] = "urn:harbor:sbom:" + artifactDigest
 	}
-	return reflect.DeepEqual(da, db)
+	if ci, ok := doc["creationInfo"].(map[string]any); ok {
+		ci["created"] = scannerRunEpoch
+	}
+	pinAnnotationDates(doc)
+	return json.Marshal(doc)
 }
 
-// stripScanMetadata removes per-scan timestamp keys at any depth.
-func stripScanMetadata(v any) {
+// pinAnnotationDates sets every annotationDate at any depth to the fixed value.
+func pinAnnotationDates(v any) {
 	switch t := v.(type) {
 	case map[string]any:
-		delete(t, "annotationDate")
+		if _, ok := t["annotationDate"]; ok {
+			t["annotationDate"] = scannerRunEpoch
+		}
 		for _, child := range t {
-			stripScanMetadata(child)
+			pinAnnotationDates(child)
 		}
 	case []any:
 		for _, child := range t {
-			stripScanMetadata(child)
+			pinAnnotationDates(child)
 		}
 	}
 }

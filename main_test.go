@@ -124,8 +124,9 @@ func TestWebhookDropsSBOM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected SBOM file: %v", err)
 	}
-	if string(got) != testSBOMContent {
-		t.Errorf("SBOM content = %q, want %q", got, testSBOMContent)
+	want, _ := normalizeSBOM([]byte(testSBOMContent), testArtifactDigest)
+	if string(got) != string(want) {
+		t.Errorf("SBOM content = %q, want normalized %q", got, want)
 	}
 
 	// No leftover "_"-prefixed temp files that the watcher would skip forever.
@@ -188,13 +189,18 @@ func TestRescanUnchangedSkipsWrite(t *testing.T) {
 	sbomDir := t.TempDir()
 	b := newTestBridge(t, harbor.URL, sbomDir)
 
-	// A previous drop of the same artifact: same SBOM apart from the scan
-	// metadata Trivy regenerates every run (document- and annotation-level).
-	previous := `{"spdxVersion":"SPDX-2.3","name":"test-sbom","creationInfo":{"created":"2026-07-01T09:30:00Z"},"documentNamespace":"http://trivy.dev/x-9999","packages":[{"name":"pkg-a","annotations":[{"annotationDate":"2026-07-01T09:30:00Z","comment":"layer-diff-id: sha256:dd"}]}]}`
-	wantFile := filepath.Join(sbomDir, "demo-2__nginx@sha256-aaaa1111.spdx.json")
-	if err := os.WriteFile(wantFile, []byte(previous), 0o644); err != nil {
+	// A previous drop of the same artifact: the normalized form of an earlier
+	// scan whose raw output differed only in the per-run scan metadata.
+	previousRaw := `{"spdxVersion":"SPDX-2.3","name":"test-sbom","creationInfo":{"created":"2026-07-01T09:30:00Z"},"documentNamespace":"http://trivy.dev/x-9999","packages":[{"name":"pkg-a","annotations":[{"annotationDate":"2026-07-01T09:30:00Z","comment":"layer-diff-id: sha256:dd"}]}]}`
+	previous, err := normalizeSBOM([]byte(previousRaw), testArtifactDigest)
+	if err != nil {
 		t.Fatal(err)
 	}
+	wantFile := filepath.Join(sbomDir, "demo-2__nginx@sha256-aaaa1111.spdx.json")
+	if err := os.WriteFile(wantFile, previous, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(wantFile)
 
 	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(
 		webhookBody("SCANNING_COMPLETED", map[string]any{
@@ -212,8 +218,39 @@ func TestRescanUnchangedSkipsWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != previous {
-		t.Errorf("file was rewritten; content = %q, want untouched %q", got, previous)
+	if string(got) != string(previous) {
+		t.Errorf("file content changed; got %q, want untouched %q", got, previous)
+	}
+	after, _ := os.Stat(wantFile)
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("file was rewritten (mtime changed); expected the write to be skipped")
+	}
+}
+
+func TestNormalizeSBOMDeterministic(t *testing.T) {
+	// Two scans of the same artifact: only the per-run metadata differs.
+	scan1 := `{"spdxVersion":"SPDX-2.3","name":"s","creationInfo":{"created":"2026-07-01T09:30:00Z"},"documentNamespace":"http://trivy.dev/x-1111","packages":[{"name":"pkg-a","annotations":[{"annotationDate":"2026-07-01T09:30:00Z","comment":"c"}]}]}`
+	scan2 := `{"spdxVersion":"SPDX-2.3","name":"s","creationInfo":{"created":"2026-07-10T18:00:00Z"},"documentNamespace":"http://trivy.dev/x-2222","packages":[{"name":"pkg-a","annotations":[{"annotationDate":"2026-07-10T18:00:00Z","comment":"c"}]}]}`
+	n1, err := normalizeSBOM([]byte(scan1), testArtifactDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, err := normalizeSBOM([]byte(scan2), testArtifactDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(n1) != string(n2) {
+		t.Errorf("same artifact should normalize to identical bytes:\n%s\n%s", n1, n2)
+	}
+
+	// A genuinely different SBOM must stay different.
+	scan3 := `{"spdxVersion":"SPDX-2.3","name":"s","creationInfo":{"created":"2026-07-10T18:00:00Z"},"documentNamespace":"http://trivy.dev/x-3333","packages":[{"name":"pkg-OTHER","annotations":[{"annotationDate":"2026-07-10T18:00:00Z","comment":"c"}]}]}`
+	n3, err := normalizeSBOM([]byte(scan3), testArtifactDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(n1) == string(n3) {
+		t.Error("different package sets must not normalize to identical bytes")
 	}
 }
 
@@ -245,8 +282,9 @@ func TestRescanChangedContentOverwrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != testSBOMContent {
-		t.Errorf("file content = %q, want overwritten with %q", got, testSBOMContent)
+	want, _ := normalizeSBOM([]byte(testSBOMContent), testArtifactDigest)
+	if string(got) != string(want) {
+		t.Errorf("file content = %q, want overwritten with normalized %q", got, want)
 	}
 }
 

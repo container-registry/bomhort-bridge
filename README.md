@@ -60,10 +60,12 @@ for self-signed HTTPS Harbor.
   file per artifact digest, so re-scans overwrite instead of duplicating.
 - Writes go to a `_`-prefixed temp file first (BOMHort's watcher ignore
   prefix), then rename — the watcher never ingests a half-written file.
-- Semantic dedup: a re-scan whose SBOM differs only in scan metadata
-  (`creationInfo`, `documentNamespace`, per-annotation `annotationDate`) is
-  skipped without writing. Trivy's output isn't byte-stable across runs, so
-  without this BOMHort's content-hash dedup re-ingests every re-scan as a
-  duplicate row.
+- Normalized output: before writing, the per-run scan metadata
+  (`creationInfo.created`, `documentNamespace`, per-annotation
+  `annotationDate`) is pinned to fixed values. Trivy's raw output isn't
+  byte-stable across runs, which would defeat BOMHort's content-hash dedup
+  and re-ingest every re-scan as a duplicate row. With normalization,
+  re-scans of an unchanged artifact produce identical bytes — dedup works
+  downstream with no state kept anywhere.
 - Vulnerability-scan completions (same `SCANNING_COMPLETED` type, no
   `sbom_overview`) are ignored.
